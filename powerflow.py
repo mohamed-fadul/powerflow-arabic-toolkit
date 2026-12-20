@@ -49,3 +49,17 @@ if __name__ == "__main__":
     print(f"|V2| = {v:.4f} pu")
     print(f"زاوية V2 = {ang:.2f} درجة")
     print(f"تقارب الحل في {iters} تكرارات")
+
+
+def line_flow(v_from, v_to, z):
+    """حساب القدرة المرسلة في خط وفقد الخط.
+
+    المدخلات جهود مركبة بالـper-unit وممانعة الخط.
+    يعيد (S_from, S_to, losses) بالـper-unit.
+    """
+    y = 1 / z
+    i_from = y * (v_from - v_to)
+    i_to = y * (v_to - v_from)
+    s_from = v_from * i_from.conjugate()
+    s_to = v_to * i_to.conjugate()
+    return s_from, s_to, s_from + s_to
