@@ -10,11 +10,15 @@
 ## ما يحتويه
 - بناء مصفوفة القبولية **Ybus** من بيانات الخطوط
 - حل نظام قضيبين بطريقة **نيوتن-رافسون (Newton-Raphson)** مع الجاكوبيان
+- حل أنظمة متعددة القضبان **Slack / PV / PQ** بطريقة نيوتن-رافسون
+- حساب تدفق القدرة في الخط وفقد الخط
 - أمثلة محلولة واختبارات
 
 ## التشغيل
 ```bash
 python powerflow.py
+python examples/example_3bus.py
+python -m unittest discover -s tests
 ```
 الناتج المتوقع للمثال الافتراضي (حمل 0.5 + j0.2 pu):
 ```
@@ -22,8 +26,29 @@ python powerflow.py
 زاوية V2 = -1.52 درجة
 ```
 
+## مثال متعدد القضبان
+```python
+from powerflow import solve_load_flow
+
+buses = [
+    {"type": "slack", "v": 1.05, "angle": 0.0},
+    {"type": "pv", "v": 1.02, "p": 0.60},
+    {"type": "pq", "p": -0.80, "q": -0.30},
+]
+lines = [
+    (0, 1, 0.02 + 0.06j),
+    (0, 2, 0.03 + 0.09j),
+    (1, 2, 0.025 + 0.075j),
+]
+
+result = solve_load_flow(buses, lines)
+print(result["magnitudes"])
+print(result["angles_deg"])
+```
+القدرة المحقونة موجبة للتوليد وسالبة للحمل، وكل القيم بالـper-unit.
+
 ## خطة التطوير
-- [ ] أنظمة متعددة القضبان (Slack / PV / PQ)
+- [x] أنظمة متعددة القضبان (Slack / PV / PQ)
 - [ ] طريقة Fast Decoupled
 - [ ] شرح عربي لكل خطوة في الحل
 
