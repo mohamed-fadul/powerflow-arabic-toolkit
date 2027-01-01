@@ -119,5 +119,79 @@ class FastDecoupledTests(unittest.TestCase):
             )
 
 
+class QLimitTests(unittest.TestCase):
+    lines = [
+        (0, 1, 0.02 + 0.06j),
+        (0, 2, 0.03 + 0.09j),
+        (1, 2, 0.025 + 0.075j),
+    ]
+
+    def buses(self, **pv_extra):
+        pv = {"type": "pv", "v": 1.02, "p": 0.60}
+        pv.update(pv_extra)
+        return [
+            {"type": "slack", "v": 1.05, "angle": 0.0},
+            pv,
+            {"type": "pq", "p": -0.80, "q": -0.30},
+        ]
+
+    def test_pv_within_q_limits_stays_pv(self):
+        # Q اللازمة هنا نحو -0.57، أي داخل الحدين
+        result = solve_load_flow(
+            self.buses(q_min=-0.80, q_max=0.30), self.lines
+        )
+        self.assertEqual(result["bus_types"], ["slack", "pv", "pq"])
+        self.assertEqual(result["q_limited_buses"], [])
+        self.assertAlmostEqual(result["magnitudes"][1], 1.02)
+
+    def test_pv_beyond_q_min_converts_to_pq_at_limit(self):
+        result = solve_load_flow(
+            self.buses(q_min=-0.30, q_max=0.30), self.lines
+        )
+        self.assertEqual(result["bus_types"], ["slack", "pq", "pq"])
+        self.assertEqual(result["q_limited_buses"], [1])
+        self.assertAlmostEqual(result["q"][1], -0.30, places=7)
+        self.assertAlmostEqual(result["p"][1], 0.60, places=7)
+        # لا يستطيع امتصاص Q كافية، فيرتفع جهده فوق المطلوب 1.02
+        self.assertGreater(result["magnitudes"][1], 1.02)
+
+    def test_converted_bus_matches_manual_pq_solution(self):
+        limited = solve_load_flow(
+            self.buses(q_min=-0.30, q_max=0.30), self.lines
+        )
+        manual = solve_load_flow(
+            [
+                {"type": "slack", "v": 1.05, "angle": 0.0},
+                {"type": "pq", "p": 0.60, "q": -0.30},
+                {"type": "pq", "p": -0.80, "q": -0.30},
+            ],
+            self.lines,
+        )
+        for magnitude, expected in zip(
+            limited["magnitudes"], manual["magnitudes"]
+        ):
+            self.assertAlmostEqual(magnitude, expected, places=7)
+
+    def test_fast_decoupled_applies_same_q_limits(self):
+        expected = solve_load_flow(
+            self.buses(q_min=-0.30, q_max=0.30), self.lines
+        )
+        result = solve_fast_decoupled(
+            self.buses(q_min=-0.30, q_max=0.30), self.lines
+        )
+        self.assertEqual(result["q_limited_buses"], [1])
+        self.assertAlmostEqual(result["q"][1], -0.30, places=6)
+        for magnitude, expected_magnitude in zip(
+            result["magnitudes"], expected["magnitudes"]
+        ):
+            self.assertAlmostEqual(magnitude, expected_magnitude, places=6)
+
+    def test_inverted_q_limits_are_rejected(self):
+        with self.assertRaises(ValueError):
+            solve_load_flow(
+                self.buses(q_min=0.30, q_max=-0.30), self.lines
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

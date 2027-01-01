@@ -143,7 +143,7 @@ def _result(voltage, angle, p_calc, q_calc, iterations, mismatch, method):
     }
 
 
-def solve_load_flow(buses, lines, tol=1e-8, max_iter=50):
+def _solve_newton_raphson_once(buses, lines, tol=1e-8, max_iter=50):
     """حل تدفق قدرة متعدد القضبان بطريقة نيوتن-رافسون.
 
     كل قضيب قاموس فيه:
@@ -233,7 +233,7 @@ def solve_load_flow(buses, lines, tol=1e-8, max_iter=50):
     raise RuntimeError("لم يتقارب حل تدفق القدرة")
 
 
-def solve_fast_decoupled(buses, lines, tol=1e-8, max_iter=100):
+def _solve_fast_decoupled_once(buses, lines, tol=1e-8, max_iter=100):
     """حل تدفق قدرة متعدد القضبان بطريقة Fast Decoupled.
 
     الفكرة التعليمية: في شبكات النقل تكون المقاومة أصغر بكثير من المفاعلة،
@@ -323,6 +323,91 @@ def solve_fast_decoupled(buses, lines, tol=1e-8, max_iter=100):
     raise RuntimeError(
         "لم يتقارب حل Fast Decoupled؛ جرّب نيوتن-رافسون، "
         "خصوصًا إذا كانت نسبة R/X كبيرة"
+    )
+
+
+
+def _solve_with_q_limits(buses, lines, solver_once, tol, max_iter):
+    """تطبيق حدود القدرة غير الفعالة على قضبان PV فوق أي من الطريقتين.
+
+    إذا تجاوزت Q المحسوبة عند قضيب PV حدَّها الأدنى ``q_min`` أو الأعلى
+    ``q_max``، فهذا يعني عمليًا أن المولد بلغ أقصى قدرته على توليد أو
+    امتصاص القدرة غير الفعالة، فلا يستطيع تثبيت الجهد عند القيمة
+    المطلوبة. عندها يتحول القضيب إلى PQ بقدرة غير فعالة ثابتة عند
+    الحد المتجاوَز، ويصبح مقدار جهده مجهولًا يُحسب من الحل، ثم يُعاد
+    الحل من آخر قيم وصلنا إليها (warm start). يبقى القضيب المحوَّل
+    PQ حتى نهاية الحل حتى لا يتذبذب بين النوعين.
+    """
+    for bus in buses:
+        q_min, q_max = bus.get("q_min"), bus.get("q_max")
+        if q_min is not None and q_max is not None and float(q_min) > float(q_max):
+            raise ValueError("يجب أن يكون q_min أصغر من q_max أو مساويًا له")
+
+    working = [dict(bus) for bus in buses]
+    limited_buses = []
+    total_iterations = 0
+    while True:
+        result = solver_once(working, lines, tol=tol, max_iter=max_iter)
+        total_iterations += result["iterations"]
+
+        violations = []
+        for i, bus in enumerate(working):
+            if str(bus.get("type", "pq")).lower() != "pv":
+                continue
+            q_min, q_max = bus.get("q_min"), bus.get("q_max")
+            if q_min is not None and result["q"][i] < float(q_min) - 1e-9:
+                violations.append((i, float(q_min)))
+            elif q_max is not None and result["q"][i] > float(q_max) + 1e-9:
+                violations.append((i, float(q_max)))
+
+        if not violations:
+            result["iterations"] = total_iterations
+            result["bus_types"] = [
+                str(bus.get("type", "pq")).lower() for bus in working
+            ]
+            result["q_limited_buses"] = limited_buses
+            return result
+
+        # تحويل كل قضيب متجاوز لحدّه إلى PQ عند الحد، مع بدء الحل
+        # التالي من الجهود والزوايا الحالية لتسريع التقارب
+        for i, limit in violations:
+            working[i]["type"] = "pq"
+            working[i]["q"] = limit
+            limited_buses.append(i)
+        for i, bus in enumerate(working):
+            kind = str(bus.get("type", "pq")).lower()
+            if kind != "slack":
+                bus["angle"] = result["angles_deg"][i]
+            if kind == "pq":
+                bus["v"] = result["magnitudes"][i]
+
+
+def solve_load_flow(buses, lines, tol=1e-8, max_iter=50):
+    """حل تدفق قدرة متعدد القضبان بطريقة نيوتن-رافسون.
+
+    صيغة القضبان والخطوط والمخرجات موثقة في
+    ``_solve_newton_raphson_once``. إضافة إلى ذلك، يمكن لقضيب PV أن
+    يحدد ``q_min`` و/أو ``q_max`` بالـper-unit؛ فإذا تجاوزت القدرة
+    غير الفعالة اللازمة لتثبيت جهده أحد الحدين، تحوّل إلى قضيب PQ
+    عند ذلك الحد ولم يعد جهده مثبتًا. النتيجة تتضمن أيضًا
+    ``bus_types`` (النوع النهائي لكل قضيب) و``q_limited_buses``
+    (أرقام القضبان التي تحوّلت بسبب الحدود).
+    """
+    return _solve_with_q_limits(
+        buses, lines, _solve_newton_raphson_once, tol, max_iter
+    )
+
+
+def solve_fast_decoupled(buses, lines, tol=1e-8, max_iter=100):
+    """حل تدفق قدرة متعدد القضبان بطريقة Fast Decoupled.
+
+    بنفس صيغة ``solve_load_flow`` تمامًا، بما فيها حدود ``q_min``
+    و``q_max`` لقضبان PV وتحوّلها إلى PQ عند تجاوز الحد، ومفتاحا
+    ``bus_types`` و``q_limited_buses`` في النتيجة. شرح فكرة الفصل
+    بين P-δ وQ-V موجود في ``_solve_fast_decoupled_once``.
+    """
+    return _solve_with_q_limits(
+        buses, lines, _solve_fast_decoupled_once, tol, max_iter
     )
 
 
