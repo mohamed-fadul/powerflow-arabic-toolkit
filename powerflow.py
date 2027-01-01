@@ -1,10 +1,8 @@
-"""أدوات بسيطة لحساب تدفق القدرة (Load Flow).
-
-تتضمن طريقتي نيوتن-رافسون (Newton-Raphson) وFast Decoupled،
-مع شرح بالعربية لكل خطوة أساسية.
-"""
+"""أدوات بسيطة لحساب تدفق القدرة (Load Flow) بطريقة نيوتن-رافسون."""
 import cmath
 import math
+
+__version__ = "0.6.0"
 
 
 def build_ybus(n_buses, lines):
@@ -48,6 +46,13 @@ def newton_raphson_2bus(v1=1.0, p2=-0.5, q2=-0.2, z=0.02 + 0.06j, tol=1e-8, max_
     raise RuntimeError("لم يتقارب الحل")
 
 
+if __name__ == "__main__":
+    v, ang, iters = newton_raphson_2bus()
+    print(f"|V2| = {v:.4f} pu")
+    print(f"زاوية V2 = {ang:.2f} درجة")
+    print(f"تقارب الحل في {iters} تكرارات")
+
+
 def line_flow(v_from, v_to, z):
     """حساب القدرة المرسلة في خط وفقد الخط.
 
@@ -62,357 +67,428 @@ def line_flow(v_from, v_to, z):
     return s_from, s_to, s_from + s_to
 
 
-def _solve_linear_system(matrix, vector):
-    """حل نظام خطي صغير بالحذف الغاوسي مع اختيار المحور الجزئي."""
-    n = len(vector)
-    rows = [row[:] + [vector[i]] for i, row in enumerate(matrix)]
+def _solve_linear(matrix, rhs):
+    """حل نظام خطي A x = b بالحذف الغاوسي مع اختيار المحور الجزئي."""
+    n = len(rhs)
+    aug = [row[:] + [rhs[i]] for i, row in enumerate(matrix)]
     for col in range(n):
-        pivot = max(range(col, n), key=lambda r: abs(rows[r][col]))
-        if abs(rows[pivot][col]) < 1e-12:
-            raise RuntimeError("مصفوفة الجاكوبيان شبه منفردة؛ راجع بيانات النظام")
-        rows[col], rows[pivot] = rows[pivot], rows[col]
-        pivot_value = rows[col][col]
-        for j in range(col, n + 1):
-            rows[col][j] /= pivot_value
-        for r in range(n):
-            if r == col:
-                continue
-            factor = rows[r][col]
-            if factor:
-                for j in range(col, n + 1):
-                    rows[r][j] -= factor * rows[col][j]
-    return [rows[i][n] for i in range(n)]
+        pivot = max(range(col, n), key=lambda r: abs(aug[r][col]))
+        if abs(aug[pivot][col]) < 1e-14:
+            raise RuntimeError("مصفوفة الجاكوبيان شاذة (singular)، راجع بيانات النظام")
+        aug[col], aug[pivot] = aug[pivot], aug[col]
+        for r in range(col + 1, n):
+            factor = aug[r][col] / aug[col][col]
+            for c in range(col, n + 1):
+                aug[r][c] -= factor * aug[col][c]
+    x = [0.0] * n
+    for i in range(n - 1, -1, -1):
+        x[i] = (aug[i][n] - sum(aug[i][j] * x[j] for j in range(i + 1, n))) / aug[i][i]
+    return x
 
 
-def _prepare_system(buses, lines):
-    """التحقق من بيانات القضبان وتجهيز القيم الأولية المشتركة بين الطريقتين."""
-    if not buses:
-        raise ValueError("يجب إدخال قضيب واحد على الأقل")
+def _power_injections(ybus, v_mag, theta):
+    """حساب القدرة الفعالة وغير الفعالة المحقونة عند كل قضيب.
 
-    types = [str(bus.get("type", "pq")).lower() for bus in buses]
-    if any(kind not in {"slack", "pv", "pq"} for kind in types):
-        raise ValueError("نوع القضيب يجب أن يكون slack أو pv أو pq")
-    if types.count("slack") != 1:
-        raise ValueError("يجب وجود قضيب Slack واحد بالضبط")
-
-    n = len(buses)
-    return {
-        "types": types,
-        "n": n,
-        "ybus": build_ybus(n, lines),
-        "voltage": [float(bus.get("v", 1.0)) for bus in buses],
-        "angle": [math.radians(float(bus.get("angle", 0.0))) for bus in buses],
-        "p_specified": [float(bus.get("p", 0.0)) for bus in buses],
-        "q_specified": [float(bus.get("q", 0.0)) for bus in buses],
-        # الزاوية مجهولة في كل القضبان عدا Slack، ومقدار الجهد مجهول في PQ فقط
-        "angle_buses": [i for i, kind in enumerate(types) if kind != "slack"],
-        "voltage_buses": [i for i, kind in enumerate(types) if kind == "pq"],
-    }
-
-
-def _power_injections(ybus, voltage, angle):
-    """حساب القدرة الفعالة وغير الفعالة المحقونة عند كل قضيب."""
-    n = len(voltage)
-    p_calc = [0.0] * n
-    q_calc = [0.0] * n
+    P_i = sum_k V_i V_k (G_ik cos(theta_i-theta_k) + B_ik sin(theta_i-theta_k))
+    Q_i = sum_k V_i V_k (G_ik sin(theta_i-theta_k) - B_ik cos(theta_i-theta_k))
+    """
+    n = len(v_mag)
+    p = [0.0] * n
+    q = [0.0] * n
     for i in range(n):
         for k in range(n):
-            g = ybus[i][k].real
-            b = ybus[i][k].imag
-            diff = angle[i] - angle[k]
-            p_calc[i] += voltage[i] * voltage[k] * (
-                g * math.cos(diff) + b * math.sin(diff)
-            )
-            q_calc[i] += voltage[i] * voltage[k] * (
-                g * math.sin(diff) - b * math.cos(diff)
-            )
-    return p_calc, q_calc
+            g, b = ybus[i][k].real, ybus[i][k].imag
+            angle = theta[i] - theta[k]
+            p[i] += v_mag[i] * v_mag[k] * (g * math.cos(angle) + b * math.sin(angle))
+            q[i] += v_mag[i] * v_mag[k] * (g * math.sin(angle) - b * math.cos(angle))
+    return p, q
 
 
-def _result(voltage, angle, p_calc, q_calc, iterations, mismatch, method):
-    """تجميع نتيجة الحل بنفس الشكل في الطريقتين."""
-    return {
-        "voltages": [cmath.rect(v, a) for v, a in zip(voltage, angle)],
-        "magnitudes": voltage[:],
-        "angles_deg": [math.degrees(value) for value in angle],
-        "p": p_calc,
-        "q": q_calc,
-        "iterations": iterations,
-        "mismatch": mismatch,
-        "method": method,
-    }
+def _solve_power_flow_nr(buses, lines, tol=1e-8, max_iter=50, trace=False):
+    """حل تدفق القدرة لنظام متعدد القضبان بطريقة نيوتن-رافسون.
 
+    المدخلات:
+      buses: قائمة قواميس، واحد لكل قضيب، بالترتيب من القضيب 0:
+        - {"type": "slack", "v": 1.05, "angle_deg": 0.0}
+          قضيب مرجعي واحد فقط: الجهد والزاوية معلومان.
+        - {"type": "pv", "p": 0.8, "v": 1.02}
+          قضيب توليد: القدرة الفعالة ومقدار الجهد معلومان.
+        - {"type": "pq", "p": -0.6, "q": -0.25}
+          قضيب حمل: القدرتان معلومتان.
+        القيم p و q هي القدرة المحقونة (التوليد ناقص الحمل) بالـper-unit،
+        فالحمل الصافي تكون قيمته سالبة.
+      lines: قائمة خطوط (from_bus, to_bus, impedance) كما في build_ybus.
 
-def _solve_newton_raphson_once(buses, lines, tol=1e-8, max_iter=50):
-    """حل تدفق قدرة متعدد القضبان بطريقة نيوتن-رافسون.
+    يعيد قاموسًا فيه:
+      voltages: الجهود المركبة، v_mag: مقادير الجهود،
+      angle_deg: زوايا الجهود بالدرجات، p و q: القدرات المحقونة المحسوبة
+      عند كل قضيب (منها قدرة قضيب Slack وقدرة PV غير الفعالة)،
+      iterations: عدد التكرارات، max_mismatch: أكبر خطأ متبقٍّ،
+      mismatch_history: أكبر خطأ في كل تكرار (لرؤية سرعة التقارب).
 
-    كل قضيب قاموس فيه:
-    - ``type``: واحد من ``"slack"`` أو ``"pv"`` أو ``"pq"``
-    - ``v``: مقدار الجهد بالـper-unit (مطلوب لـSlack وPV، وتخمين أولي لـPQ)
-    - ``angle``: زاوية الجهد بالدرجات (اختيارية، الافتراضي صفر)
-    - ``p`` و``q``: القدرة الفعالة وغير الفعالة المحقونة بالـper-unit.
-      الحمل يكون سالبًا، والتوليد موجبًا.
-
-    الخطوط قائمة من ``(from_bus, to_bus, impedance)`` بترقيم يبدأ من صفر.
-    يعيد قاموسًا فيه الجهود المركبة ومقاديرها وزواياها بالدرجات،
-    والقدرات المحقونة المحسوبة، وعدد التكرارات، وأكبر عدم تطابق.
+    إذا مرّرت trace=True يضاف مفتاح steps: قائمة بكل خطوة من الحل
+    (الجهود والزوايا والقدرات المحسوبة وأخطاء القدرة والتصحيحات
+    في كل تكرار)، تصلح للشرح التعليمي عبر format_steps_arabic.
     """
-    system = _prepare_system(buses, lines)
-    ybus = system["ybus"]
-    voltage = system["voltage"]
-    angle = system["angle"]
-    p_specified = system["p_specified"]
-    q_specified = system["q_specified"]
-    angle_buses = system["angle_buses"]
-    voltage_buses = system["voltage_buses"]
+    n = len(buses)
+    if n < 2:
+        raise ValueError("النظام يحتاج قضيبين على الأقل")
+    types = [str(bus.get("type", "")).lower() for bus in buses]
+    if types.count("slack") != 1:
+        raise ValueError("النظام يحتاج قضيب Slack واحدًا بالضبط")
+    if any(t not in ("slack", "pv", "pq") for t in types):
+        raise ValueError("نوع القضيب يجب أن يكون slack أو pv أو pq")
 
-    mismatch = float("inf")
-    for iteration in range(max_iter + 1):
-        p_calc, q_calc = _power_injections(ybus, voltage, angle)
-        errors = [p_specified[i] - p_calc[i] for i in angle_buses]
-        errors += [q_specified[i] - q_calc[i] for i in voltage_buses]
-        mismatch = max((abs(error) for error in errors), default=0.0)
-        if mismatch < tol:
-            return _result(
-                voltage, angle, p_calc, q_calc, iteration, mismatch,
-                "newton_raphson",
-            )
-        if iteration == max_iter:
-            break
+    ybus = build_ybus(n, lines)
+    v_mag = [float(bus.get("v", 1.0)) for bus in buses]
+    theta = [math.radians(float(bus.get("angle_deg", bus.get("angle", 0.0)))) for bus in buses]
+    p_spec = [float(bus.get("p", 0.0)) for bus in buses]
+    q_spec = [float(bus.get("q", 0.0)) for bus in buses]
 
-        # الجاكوبيان: [dP/dδ dP/dV; dQ/dδ dQ/dV]
-        variables = [(i, "angle") for i in angle_buses]
-        variables += [(i, "voltage") for i in voltage_buses]
-        equations = [(i, "p") for i in angle_buses]
-        equations += [(i, "q") for i in voltage_buses]
+    # المجهولات: زوايا كل القضبان عدا Slack، ومقادير جهد قضبان PQ فقط.
+    angle_buses = [i for i in range(n) if types[i] != "slack"]
+    voltage_buses = [i for i in range(n) if types[i] == "pq"]
+
+    mismatch_history = []
+    steps = []
+    for iteration in range(1, max_iter + 1):
+        p_calc, q_calc = _power_injections(ybus, v_mag, theta)
+        # أخطاء القدرة: المعلوم ناقص المحسوب
+        mismatch = [p_spec[i] - p_calc[i] for i in angle_buses]
+        mismatch += [q_spec[i] - q_calc[i] for i in voltage_buses]
+        max_mismatch = max((abs(m) for m in mismatch), default=0.0)
+        mismatch_history.append(max_mismatch)
+        step = None
+        if trace:
+            step = {
+                # رقم الخطوة = عدد التصحيحات المطبقة حتى الآن
+                # (0 هي التخمين الابتدائي قبل أي تصحيح)
+                "iteration": iteration - 1,
+                "v_mag": v_mag[:],
+                "angle_deg": [math.degrees(t) for t in theta],
+                "p_calc": p_calc[:],
+                "q_calc": q_calc[:],
+                "mismatch_p": {i: p_spec[i] - p_calc[i] for i in angle_buses},
+                "mismatch_q": {i: q_spec[i] - q_calc[i] for i in voltage_buses},
+                "max_mismatch": max_mismatch,
+                "correction_theta_deg": {},
+                "correction_v": {},
+                "converged": max_mismatch < tol,
+            }
+            steps.append(step)
+        if max_mismatch < tol:
+            voltages = [cmath.rect(v_mag[i], theta[i]) for i in range(n)]
+            result = {
+                "voltages": voltages,
+                "v_mag": v_mag[:],
+                "angle_deg": [math.degrees(t) for t in theta],
+                "p": p_calc,
+                "q": q_calc,
+                "iterations": iteration - 1,
+                "max_mismatch": max_mismatch,
+                "mismatch_history": mismatch_history,
+                "magnitudes": v_mag[:],
+                "angles_deg": [math.degrees(t) for t in theta],
+                "bus_types": types[:],
+                "q_limited_buses": [],
+            }
+            if trace:
+                result["steps"] = steps
+            return result
+
+        # بناء الجاكوبيان: [dP/dtheta  dP/dV; dQ/dtheta  dQ/dV]
+        rows = [(i, "p") for i in angle_buses] + [(i, "q") for i in voltage_buses]
+        cols = [(k, "theta") for k in angle_buses] + [(k, "v") for k in voltage_buses]
         jacobian = []
-        for i, equation in equations:
+        for i, kind in rows:
             row = []
-            for k, variable in variables:
-                g_ik = ybus[i][k].real
-                b_ik = ybus[i][k].imag
-                diff = angle[i] - angle[k]
-                if equation == "p" and variable == "angle":
-                    if i == k:
-                        value = -q_calc[i] - ybus[i][i].imag * voltage[i] ** 2
+            for k, var in cols:
+                g, b = ybus[i][k].real, ybus[i][k].imag
+                angle = theta[i] - theta[k]
+                if i == k:
+                    if kind == "p" and var == "theta":
+                        value = -q_calc[i] - b * v_mag[i] ** 2
+                    elif kind == "p":
+                        value = p_calc[i] / v_mag[i] + g * v_mag[i]
+                    elif var == "theta":
+                        value = p_calc[i] - g * v_mag[i] ** 2
                     else:
-                        value = voltage[i] * voltage[k] * (
-                            g_ik * math.sin(diff) - b_ik * math.cos(diff)
-                        )
-                elif equation == "p" and variable == "voltage":
-                    if i == k:
-                        value = p_calc[i] / voltage[i] + ybus[i][i].real * voltage[i]
-                    else:
-                        value = voltage[i] * (
-                            g_ik * math.cos(diff) + b_ik * math.sin(diff)
-                        )
-                elif equation == "q" and variable == "angle":
-                    if i == k:
-                        value = p_calc[i] - ybus[i][i].real * voltage[i] ** 2
-                    else:
-                        value = -voltage[i] * voltage[k] * (
-                            g_ik * math.cos(diff) + b_ik * math.sin(diff)
-                        )
-                else:  # dQ/dV
-                    if i == k:
-                        value = q_calc[i] / voltage[i] - ybus[i][i].imag * voltage[i]
-                    else:
-                        value = voltage[i] * (
-                            g_ik * math.sin(diff) - b_ik * math.cos(diff)
-                        )
+                        value = q_calc[i] / v_mag[i] - b * v_mag[i]
+                elif kind == "p" and var == "theta":
+                    value = v_mag[i] * v_mag[k] * (
+                        g * math.sin(angle) - b * math.cos(angle)
+                    )
+                elif kind == "p":
+                    value = v_mag[i] * (g * math.cos(angle) + b * math.sin(angle))
+                elif var == "theta":
+                    value = -v_mag[i] * v_mag[k] * (
+                        g * math.cos(angle) + b * math.sin(angle)
+                    )
+                else:
+                    value = v_mag[i] * (g * math.sin(angle) - b * math.cos(angle))
                 row.append(value)
             jacobian.append(row)
 
-        correction = _solve_linear_system(jacobian, errors)
-        for (bus_index, variable), delta in zip(variables, correction):
-            if variable == "angle":
-                angle[bus_index] += delta
-            else:
-                voltage[bus_index] += delta
+        correction = _solve_linear(jacobian, mismatch)
+        for idx, i in enumerate(angle_buses):
+            theta[i] += correction[idx]
+            if step is not None:
+                step["correction_theta_deg"][i] = math.degrees(correction[idx])
+        for idx, i in enumerate(voltage_buses):
+            v_mag[i] += correction[len(angle_buses) + idx]
+            if step is not None:
+                step["correction_v"][i] = correction[len(angle_buses) + idx]
 
-    raise RuntimeError("لم يتقارب حل تدفق القدرة")
+    raise RuntimeError("لم يتقارب الحل، جرّب مراجعة البيانات أو زيادة max_iter")
 
 
-def _solve_fast_decoupled_once(buses, lines, tol=1e-8, max_iter=100):
-    """حل تدفق قدرة متعدد القضبان بطريقة Fast Decoupled.
+def format_steps_arabic(buses, steps, tol=1e-8):
+    """تحويل خطوات الحل (من solve_power_flow مع trace=True) إلى شرح عربي.
 
-    الفكرة التعليمية: في شبكات النقل تكون المقاومة أصغر بكثير من المفاعلة،
-    فتتأثر القدرة الفعالة P أساسًا بزوايا الجهد δ، وتتأثر القدرة غير
-    الفعالة Q أساسًا بمقادير الجهد V. لذلك نفصل المسألة إلى خطوتين
-    ثابتتين لا تتغير مصفوفتاهما أثناء التكرار:
-
-    - ``ΔP / V = B' · Δδ``  لكل القضبان عدا Slack
-    - ``ΔQ / V = B'' · ΔV`` لقضبان PQ فقط
-
-    حيث تُبنى B' من مقلوب مفاعلة الخطوط ``1/x`` مع إهمال المقاومة،
-    وتُبنى B'' من سالب الجزء التخيلي لمصفوفة Ybus.
-    المدخلات والمخرجات بنفس صيغة ``solve_load_flow`` تمامًا،
-    حتى يسهل مقارنة الطريقتين على نفس المثال.
-
-    ملاحظة: لأن المصفوفتين ثابتتان، تحتاج هذه الطريقة عادة تكرارات
-    أكثر من نيوتن-رافسون، لكن كل تكرار أرخص حسابيًا. وتضعف دقة
-    التقارب إذا كانت نسبة R/X كبيرة.
+    يشرح كل خطوة بأرقامها الفعلية: التخمين الابتدائي، حساب القدرة
+    المحقونة، أخطاء القدرة ΔP وΔQ (المعلوم ناقص المحسوب)، حل معادلة
+    الجاكوبيان [ΔP; ΔQ] = J [Δθ; ΔV] للحصول على التصحيحات، ثم تحديث
+    الزوايا والجهود، حتى يصبح أكبر خطأ أصغر من tol فيتقارب الحل.
     """
-    system = _prepare_system(buses, lines)
-    ybus = system["ybus"]
-    voltage = system["voltage"]
-    angle = system["angle"]
-    p_specified = system["p_specified"]
-    q_specified = system["q_specified"]
-    angle_buses = system["angle_buses"]
-    voltage_buses = system["voltage_buses"]
-
-    # بناء B': القطر مجموع 1/x للخطوط المتصلة بالقضيب،
-    # وخارج القطر سالب 1/x للخط الرابط بين القضيبين
-    position = {bus: idx for idx, bus in enumerate(angle_buses)}
-    b_prime = [[0.0] * len(angle_buses) for _ in angle_buses]
-    for f, t, z in lines:
-        if z.imag == 0:
-            raise ValueError(
-                "طريقة Fast Decoupled تتطلب مفاعلة خط غير صفرية (x ≠ 0)"
+    types = [str(bus.get("type", "")).lower() for bus in buses]
+    lines_out = []
+    lines_out.append("شرح حل تدفق القدرة بطريقة نيوتن-رافسون خطوة بخطوة")
+    lines_out.append("=" * 55)
+    lines_out.append(
+        "المجهولات: زوايا جهد كل القضبان عدا Slack، "
+        "ومقادير جهد قضبان PQ فقط؛ أما جهد Slack وPV وقدراتهما "
+        "المعلومة فثابتة طوال الحل."
+    )
+    for step in steps:
+        lines_out.append("")
+        if step["iteration"] == 0:
+            lines_out.append(
+                "الخطوة 0 — التخمين الابتدائي (Flat Start): نبدأ بزوايا صفر "
+                "وجهود PQ عند 1.0 pu ما لم يُعطَ تخمين آخر، "
+                "ثم نحسّن التخمين تكرارًا بعد تكرار."
             )
-        inv_x = 1.0 / z.imag
-        for bus in (f, t):
-            if bus in position:
-                b_prime[position[bus]][position[bus]] += inv_x
-        if f in position and t in position:
-            b_prime[position[f]][position[t]] -= inv_x
-            b_prime[position[t]][position[f]] -= inv_x
+        else:
+            lines_out.append(f"الخطوة {step['iteration']} — بعد تطبيق التصحيح السابق:")
+        for i, bus_type in enumerate(types):
+            lines_out.append(
+                f"  القضيب {i} ({bus_type}): |V| = {step['v_mag'][i]:.4f} pu، "
+                f"الزاوية = {step['angle_deg'][i]:+.3f} درجة، "
+                f"P المحسوبة = {step['p_calc'][i]:+.4f} pu، "
+                f"Q المحسوبة = {step['q_calc'][i]:+.4f} pu"
+            )
+        lines_out.append(
+            "  أخطاء القدرة (المعلوم ناقص المحسوب): "
+            + "، ".join(
+                [f"ΔP{i} = {v:+.4f}" for i, v in step["mismatch_p"].items()]
+                + [f"ΔQ{i} = {v:+.4f}" for i, v in step["mismatch_q"].items()]
+            )
+            + " pu"
+        )
+        lines_out.append(f"  أكبر خطأ = {step['max_mismatch']:.3e} pu")
+        if step["converged"]:
+            lines_out.append(
+                f"  أكبر خطأ أصغر من حد التقارب tol = {tol:.0e}، "
+                "إذن تقارب الحل والجهود أعلاه هي النتيجة النهائية."
+            )
+        else:
+            lines_out.append(
+                "  نحل معادلة الجاكوبيان [ΔP; ΔQ] = J [Δθ; ΔV] "
+                "للحصول على تصحيحات الزوايا والجهود:"
+            )
+            for i, d_theta in step["correction_theta_deg"].items():
+                lines_out.append(
+                    f"    Δθ{i} = {d_theta:+.3f} درجة، "
+                    f"فتصبح الزاوية {step['angle_deg'][i] + d_theta:+.3f} درجة"
+                )
+            for i, d_v in step["correction_v"].items():
+                lines_out.append(
+                    f"    ΔV{i} = {d_v:+.4f} pu، "
+                    f"فيصبح |V{i}| = {step['v_mag'][i] + d_v:.4f} pu"
+                )
+    return "\n".join(lines_out)
 
-    # بناء B'': سالب الجزء التخيلي من Ybus لقضبان PQ
+
+
+
+def _solve_fast_decoupled_core(buses, lines, tol=1e-8, max_iter=100):
+    """حل تدفق القدرة بطريقة Fast Decoupled (FDLF) — صيغة XB.
+
+    الفكرة: في شبكات النقل X أكبر بكثير من R، وزوايا الجهود صغيرة،
+    ومقادير الجهود قريبة من 1 pu. عندها ترتبط القدرة الفعالة P
+    بزوايا الجهد theta أساسًا، والقدرة غير الفعالة Q بمقادير الجهد V
+    أساسًا، فينفصل الحل إلى معادلتين خطيتين ثابتتين لا تتغيران
+    من تكرار لآخر (بدل بناء الجاكوبيان الكامل كل مرة كما في نيوتن-رافسون):
+
+        [dP / V] = B'  [d_theta]      (لقضبان PV وPQ)
+        [dQ / V] = B''  [dV]          (لقضبان PQ فقط)
+
+    حيث B' تُبنى من مقلوب مفاعلات الخطوط 1/x مع إهمال المقاومة،
+    وB'' هي سالب الجزء التخيلي من Ybus. لذلك تكون كل تكراراتها
+    أرخص حسابيًا، لكنها تحتاج عادة تكرارات أكثر من نيوتن-رافسون،
+    وقد تتقارب ببطء أو لا تتقارب إذا لم يتحقق شرط X >> R.
+
+    المدخلات والمخرجات بنفس صيغة solve_power_flow تمامًا،
+    فيسهل مقارنة نتيجتي الطريقتين على نفس النظام.
+    """
+    n = len(buses)
+    if n < 2:
+        raise ValueError("النظام يحتاج قضيبين على الأقل")
+    types = [str(bus.get("type", "")).lower() for bus in buses]
+    if types.count("slack") != 1:
+        raise ValueError("النظام يحتاج قضيب Slack واحدًا بالضبط")
+    if any(t not in ("slack", "pv", "pq") for t in types):
+        raise ValueError("نوع القضيب يجب أن يكون slack أو pv أو pq")
+
+    ybus = build_ybus(n, lines)
+    v_mag = [float(bus.get("v", 1.0)) for bus in buses]
+    theta = [math.radians(float(bus.get("angle_deg", bus.get("angle", 0.0)))) for bus in buses]
+    p_spec = [float(bus.get("p", 0.0)) for bus in buses]
+    q_spec = [float(bus.get("q", 0.0)) for bus in buses]
+
+    angle_buses = [i for i in range(n) if types[i] != "slack"]
+    voltage_buses = [i for i in range(n) if types[i] == "pq"]
+
+    # B': من مفاعلات الخطوط فقط (إهمال المقاومة R)
+    b_prime_full = [[0.0] * n for _ in range(n)]
+    for f, t, z in lines:
+        if abs(z.imag) < 1e-14:
+            raise ValueError("طريقة Fast Decoupled تحتاج مفاعلة خط غير صفرية")
+        susceptance = 1.0 / z.imag
+        b_prime_full[f][f] += susceptance
+        b_prime_full[t][t] += susceptance
+        b_prime_full[f][t] -= susceptance
+        b_prime_full[t][f] -= susceptance
+    b_prime = [[b_prime_full[i][k] for k in angle_buses] for i in angle_buses]
+
+    # B'': سالب الجزء التخيلي من Ybus لقضبان PQ
     b_double_prime = [
         [-ybus[i][k].imag for k in voltage_buses] for i in voltage_buses
     ]
 
-    mismatch = float("inf")
-    for iteration in range(max_iter + 1):
-        p_calc, q_calc = _power_injections(ybus, voltage, angle)
-        dp = [p_specified[i] - p_calc[i] for i in angle_buses]
-        dq = [q_specified[i] - q_calc[i] for i in voltage_buses]
-        mismatch = max(
-            (abs(error) for error in dp + dq), default=0.0
+    mismatch_history = []
+    for iteration in range(1, max_iter + 1):
+        p_calc, q_calc = _power_injections(ybus, v_mag, theta)
+        mismatch_p = [p_spec[i] - p_calc[i] for i in angle_buses]
+        mismatch_q = [q_spec[i] - q_calc[i] for i in voltage_buses]
+        max_mismatch = max(
+            (abs(m) for m in mismatch_p + mismatch_q), default=0.0
         )
-        if mismatch < tol:
-            return _result(
-                voltage, angle, p_calc, q_calc, iteration, mismatch,
-                "fast_decoupled",
-            )
-        if iteration == max_iter:
-            break
+        mismatch_history.append(max_mismatch)
+        if max_mismatch < tol:
+            voltages = [cmath.rect(v_mag[i], theta[i]) for i in range(n)]
+            return {
+                "voltages": voltages,
+                "v_mag": v_mag[:],
+                "angle_deg": [math.degrees(t) for t in theta],
+                "p": p_calc,
+                "q": q_calc,
+                "iterations": iteration - 1,
+                "max_mismatch": max_mismatch,
+                "mismatch_history": mismatch_history,
+                "magnitudes": v_mag[:],
+                "angles_deg": [math.degrees(t) for t in theta],
+                "bus_types": types[:],
+                "q_limited_buses": [],
+            }
 
-        # الخطوة الأولى: تصحيح الزوايا من عدم تطابق القدرة الفعالة
+        # نصف التكرار الأول: تحديث الزوايا من أخطاء القدرة الفعالة
         if angle_buses:
-            rhs = [dp[idx] / voltage[i] for idx, i in enumerate(angle_buses)]
-            for i, delta in zip(
-                angle_buses, _solve_linear_system(b_prime, rhs)
-            ):
-                angle[i] += delta
-
-        # الخطوة الثانية: إعادة حساب Q بعد تحديث الزوايا، ثم تصحيح الجهود
-        if voltage_buses:
-            _, q_calc = _power_injections(ybus, voltage, angle)
             rhs = [
-                (q_specified[i] - q_calc[i]) / voltage[i]
-                for i in voltage_buses
+                mismatch_p[idx] / v_mag[i]
+                for idx, i in enumerate(angle_buses)
             ]
-            for i, delta in zip(
-                voltage_buses, _solve_linear_system(b_double_prime, rhs)
-            ):
-                voltage[i] += delta
+            d_theta = _solve_linear(b_prime, rhs)
+            for idx, i in enumerate(angle_buses):
+                theta[i] += d_theta[idx]
+
+        # نصف التكرار الثاني: تحديث مقادير الجهد من أخطاء القدرة
+        # غير الفعالة بعد إعادة حسابها بالزوايا الجديدة
+        if voltage_buses:
+            _, q_calc = _power_injections(ybus, v_mag, theta)
+            rhs = [
+                (q_spec[i] - q_calc[i]) / v_mag[i] for i in voltage_buses
+            ]
+            # المعادلة: dQ/V = B'' dV حيث B'' سالب الجزء التخيلي من Ybus
+            d_v = _solve_linear(b_double_prime, rhs)
+            for idx, i in enumerate(voltage_buses):
+                v_mag[i] += d_v[idx]
 
     raise RuntimeError(
-        "لم يتقارب حل Fast Decoupled؛ جرّب نيوتن-رافسون، "
-        "خصوصًا إذا كانت نسبة R/X كبيرة"
+        "لم يتقارب الحل بطريقة Fast Decoupled، "
+        "جرّب نيوتن-رافسون أو راجع شرط X >> R في بيانات الخطوط"
     )
 
 
+def _with_q_limits(core_solver, buses, lines, kwargs):
+    """تطبيق حدود القدرة غير الفعالة Q limits لقضبان PV حول أي طريقة حل.
 
-def _solve_with_q_limits(buses, lines, solver_once, tol, max_iter):
-    """تطبيق حدود القدرة غير الفعالة على قضبان PV فوق أي من الطريقتين.
-
-    إذا تجاوزت Q المحسوبة عند قضيب PV حدَّها الأدنى ``q_min`` أو الأعلى
-    ``q_max``، فهذا يعني عمليًا أن المولد بلغ أقصى قدرته على توليد أو
-    امتصاص القدرة غير الفعالة، فلا يستطيع تثبيت الجهد عند القيمة
-    المطلوبة. عندها يتحول القضيب إلى PQ بقدرة غير فعالة ثابتة عند
-    الحد المتجاوَز، ويصبح مقدار جهده مجهولًا يُحسب من الحل، ثم يُعاد
-    الحل من آخر قيم وصلنا إليها (warm start). يبقى القضيب المحوَّل
-    PQ حتى نهاية الحل حتى لا يتذبذب بين النوعين.
+    المولد الحقيقي لا يستطيع توليد أو امتصاص قدرة غير فعالة بلا نهاية:
+    إذا احتاج تثبيت جهد قضيب PV قدرة Q خارج حديه الاختياريين
+    q_min وq_max، يتحول القضيب إلى PQ بقدرة غير فعالة ثابتة عند
+    الحد المتجاوَز ويصبح جهده مجهولًا يُحسب من الحل، ثم يُعاد الحل.
+    النتيجة تخبرك بما حدث عبر bus_types (النوع النهائي لكل قضيب)
+    وq_limited_buses (أرقام القضبان المتحوّلة). من غير حدود يبقى
+    السلوك كما كان تمامًا (توافق خلفي).
     """
     for bus in buses:
-        q_min, q_max = bus.get("q_min"), bus.get("q_max")
-        if q_min is not None and q_max is not None and float(q_min) > float(q_max):
-            raise ValueError("يجب أن يكون q_min أصغر من q_max أو مساويًا له")
-
+        if str(bus.get("type", "")).lower() == "pv":
+            q_min, q_max = bus.get("q_min"), bus.get("q_max")
+            if q_min is not None and q_max is not None and q_min > q_max:
+                raise ValueError("q_min يجب أن يكون أصغر من q_max أو يساويه")
     working = [dict(bus) for bus in buses]
-    limited_buses = []
-    total_iterations = 0
+    q_limited_buses = []
     while True:
-        result = solver_once(working, lines, tol=tol, max_iter=max_iter)
-        total_iterations += result["iterations"]
-
+        result = core_solver(working, lines, **kwargs)
         violations = []
         for i, bus in enumerate(working):
-            if str(bus.get("type", "pq")).lower() != "pv":
+            if str(bus.get("type", "")).lower() != "pv":
                 continue
-            q_min, q_max = bus.get("q_min"), bus.get("q_max")
-            if q_min is not None and result["q"][i] < float(q_min) - 1e-9:
-                violations.append((i, float(q_min)))
-            elif q_max is not None and result["q"][i] > float(q_max) + 1e-9:
+            q_max, q_min = bus.get("q_max"), bus.get("q_min")
+            if q_max is not None and result["q"][i] > q_max + 1e-9:
                 violations.append((i, float(q_max)))
-
+            elif q_min is not None and result["q"][i] < q_min - 1e-9:
+                violations.append((i, float(q_min)))
         if not violations:
-            result["iterations"] = total_iterations
-            result["bus_types"] = [
-                str(bus.get("type", "pq")).lower() for bus in working
-            ]
-            result["q_limited_buses"] = limited_buses
-            return result
-
-        # تحويل كل قضيب متجاوز لحدّه إلى PQ عند الحد، مع بدء الحل
-        # التالي من الجهود والزوايا الحالية لتسريع التقارب
+            break
         for i, limit in violations:
-            working[i]["type"] = "pq"
-            working[i]["q"] = limit
-            limited_buses.append(i)
-        for i, bus in enumerate(working):
-            kind = str(bus.get("type", "pq")).lower()
-            if kind != "slack":
-                bus["angle"] = result["angles_deg"][i]
-            if kind == "pq":
-                bus["v"] = result["magnitudes"][i]
+            # يتحول إلى PQ عند الحد، ويبقى جهده الحالي تخمينًا ابتدائيًا
+            working[i] = {**working[i], "type": "pq", "q": limit,
+                          "v": result["v_mag"][i]}
+            q_limited_buses.append(i)
+    result["bus_types"] = [
+        str(bus.get("type", "")).lower() for bus in working
+    ]
+    result["q_limited_buses"] = q_limited_buses
+    return result
 
 
-def solve_load_flow(buses, lines, tol=1e-8, max_iter=50):
-    """حل تدفق قدرة متعدد القضبان بطريقة نيوتن-رافسون.
+def solve_power_flow(buses, lines, tol=1e-8, max_iter=50, trace=False):
+    """حل تدفق القدرة متعدد القضبان (Slack/PV/PQ) بنيوتن-رافسون.
 
-    صيغة القضبان والخطوط والمخرجات موثقة في
-    ``_solve_newton_raphson_once``. إضافة إلى ذلك، يمكن لقضيب PV أن
-    يحدد ``q_min`` و/أو ``q_max`` بالـper-unit؛ فإذا تجاوزت القدرة
-    غير الفعالة اللازمة لتثبيت جهده أحد الحدين، تحوّل إلى قضيب PQ
-    عند ذلك الحد ولم يعد جهده مثبتًا. النتيجة تتضمن أيضًا
-    ``bus_types`` (النوع النهائي لكل قضيب) و``q_limited_buses``
-    (أرقام القضبان التي تحوّلت بسبب الحدود).
+    يدعم حدود القدرة غير الفعالة الاختيارية q_min/q_max لقضبان PV
+    (انظر _with_q_limits)، وخيار trace=True للشرح العربي خطوة بخطوة
+    عبر format_steps_arabic. المدخلات والمخرجات موثقة في
+    _solve_power_flow_nr.
     """
-    return _solve_with_q_limits(
-        buses, lines, _solve_newton_raphson_once, tol, max_iter
+    return _with_q_limits(
+        _solve_power_flow_nr, buses, lines,
+        {"tol": tol, "max_iter": max_iter, "trace": trace},
     )
 
 
 def solve_fast_decoupled(buses, lines, tol=1e-8, max_iter=100):
-    """حل تدفق قدرة متعدد القضبان بطريقة Fast Decoupled.
+    """حل تدفق القدرة بطريقة Fast Decoupled (صيغة XB).
 
-    بنفس صيغة ``solve_load_flow`` تمامًا، بما فيها حدود ``q_min``
-    و``q_max`` لقضبان PV وتحوّلها إلى PQ عند تجاوز الحد، ومفتاحا
-    ``bus_types`` و``q_limited_buses`` في النتيجة. شرح فكرة الفصل
-    بين P-δ وQ-V موجود في ``_solve_fast_decoupled_once``.
+    بنفس مدخلات ومخرجات solve_power_flow، ويدعم حدود q_min/q_max
+    لقضبان PV بنفس الطريقة.
     """
-    return _solve_with_q_limits(
-        buses, lines, _solve_fast_decoupled_once, tol, max_iter
+    return _with_q_limits(
+        _solve_fast_decoupled_core, buses, lines,
+        {"tol": tol, "max_iter": max_iter},
     )
 
 
-if __name__ == "__main__":
-    v, ang, iters = newton_raphson_2bus()
-    print(f"|V2| = {v:.4f} pu")
-    print(f"زاوية V2 = {ang:.2f} درجة")
-    print(f"تقارب الحل في {iters} تكرارات")
+# أسماء بديلة متوافقة مع النسخ المرفوعة على GitHub
+solve_load_flow = solve_power_flow
+load_flow = solve_power_flow
+fast_decoupled_load_flow = solve_fast_decoupled
